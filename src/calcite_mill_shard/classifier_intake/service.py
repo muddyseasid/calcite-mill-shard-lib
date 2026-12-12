@@ -52,6 +52,7 @@ class ClassifierIntakeService:
         rejected: list[RejectedFrameRecord] = []
         valid_candidates: list[MillTelemetryFrame] = []
         masked_count = future_cutoff_count = non_finite_count = 0
+        malformed_version_count = 0
 
         for idx, item in enumerate(raw_frames):
             parsed, rej = self._parse_and_validate(item, idx, policy)
@@ -63,6 +64,8 @@ class ClassifierIntakeService:
                     future_cutoff_count += 1
                 elif rej.reason == FrameRejectionReason.NON_FINITE_VALUE:
                     non_finite_count += 1
+                elif rej.reason == FrameRejectionReason.MALFORMED_CALIBRATION_VERSION:
+                    malformed_version_count += 1
                 continue
             assert parsed is not None
             valid_candidates.append(parsed)
@@ -86,6 +89,10 @@ class ClassifierIntakeService:
             seen_keys.add(frame.canonical_key)
             accepted.append(frame)
 
+        pinned_version, accepted, version_mix_count = self._enforce_version_pin(
+            accepted, policy, rejected
+        )
+
         buckets: list[list[MillTelemetryFrame]] = [[] for _ in range(shard_count)]
         for frame in accepted:
             buckets[self.assign_shard(frame.canonical_key, shard_count)].append(frame)
@@ -100,7 +107,49 @@ class ClassifierIntakeService:
             future_cutoff_count=future_cutoff_count,
             non_finite_count=non_finite_count,
             duplicate_key_count=duplicate_key_count,
+            calibration_version=pinned_version,
+            version_mix_count=version_mix_count + malformed_version_count,
         )
+
+    def _enforce_version_pin(
+        self,
+        accepted: list[MillTelemetryFrame],
+        policy: IntakeWindowPolicy,
+        rejected: list[RejectedFrameRecord],
+    ) -> tuple[str, list[MillTelemetryFrame], int]:
+        """Guarantee one calibration version per batch: split or reject mixed frames."""
+        if not accepted:
+            pinned = policy.expected_calibration_version or "legacy-v1"
+            return pinned, accepted, 0
+
+        versions = sorted({frame.calibration_version for frame in accepted})
+        if len(versions) == 1:
+            return versions[0], accepted, 0
+
+        if policy.expected_calibration_version is not None:
+            pinned_version = policy.expected_calibration_version
+        else:
+            # Deterministic, arrival-order-independent choice of the surviving version.
+            pinned_version = versions[0]
+
+        kept: list[MillTelemetryFrame] = []
+        mix_rejected = 0
+        for frame in accepted:
+            if frame.calibration_version == pinned_version:
+                kept.append(frame)
+            else:
+                mix_rejected += 1
+                rejected.append(
+                    RejectedFrameRecord(
+                        self._format_key(frame.canonical_key),
+                        FrameRejectionReason.CALIBRATION_VERSION_MIX,
+                        (
+                            f"frame version={frame.calibration_version} "
+                            f"excluded from batch pinned to {pinned_version}"
+                        ),
+                    )
+                )
+        return pinned_version, kept, mix_rejected
 
     def _parse_and_validate(
         self,
@@ -115,6 +164,7 @@ class ClassifierIntakeService:
                 "grinding_pressure_mpa": item.grinding_pressure_mpa, "air_sweep_m3h": item.air_sweep_m3h,
                 "feed_moisture_pct": item.feed_moisture_pct, "d50_um": item.d50_um, "d97_um": item.d97_um,
                 "is_bypass": item.is_bypass, "is_padded": item.is_padded,
+                "calibration_version": item.calibration_version,
             }
         elif isinstance(item, Mapping):
             raw_map = item
@@ -148,6 +198,10 @@ class ClassifierIntakeService:
         if range_err is not None:
             return None, RejectedFrameRecord(raw_key, FrameRejectionReason.OUT_OF_RANGE, range_err)
 
+        cal_version, ver_err = self._extract_calibration_version(raw_map, policy)
+        if ver_err is not None:
+            return None, RejectedFrameRecord(raw_key, FrameRejectionReason.MALFORMED_CALIBRATION_VERSION, ver_err)
+
         mill_line, wheel_ch, laser_seq = key_tuple
         return (
             MillTelemetryFrame(
@@ -155,6 +209,7 @@ class ClassifierIntakeService:
                 rotor_rpm=parsed_nums["rotor_rpm"], grinding_pressure_mpa=parsed_nums["grinding_pressure_mpa"],
                 air_sweep_m3h=parsed_nums["air_sweep_m3h"], feed_moisture_pct=parsed_nums["feed_moisture_pct"],
                 d50_um=parsed_nums["d50_um"], d97_um=parsed_nums["d97_um"],
+                calibration_version=cal_version,
             ),
             None,
         )
@@ -194,6 +249,20 @@ class ClassifierIntakeService:
             except (InvalidOperation, ValueError):
                 return None
             return dec if dec.is_finite() else None
+
+    def _extract_calibration_version(
+        self, raw_map: Mapping[str, object], policy: IntakeWindowPolicy
+    ) -> tuple[str, str | None]:
+        raw = raw_map.get("calibration_version")
+        version = "legacy-v1" if raw is None else raw
+        if not isinstance(version, str) or not version.strip():
+            return "", "calibration_version must be a non-empty string"
+        version = version.strip()
+        if any(ch.isspace() for ch in version):
+            return "", "calibration_version must not contain whitespace"
+        # Pin mismatch is enforced deterministically after parsing via
+        # _enforce_version_pin so it is recorded as CALIBRATION_VERSION_MIX.
+        return version, None
 
     def _check_physical_bounds(self, nums: Mapping[str, Decimal], policy: IntakeWindowPolicy) -> str | None:
         zero = Decimal("0")

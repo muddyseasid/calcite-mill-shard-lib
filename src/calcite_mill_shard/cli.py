@@ -36,6 +36,24 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_fault.add_argument("--db", default=":memory:", help="SQLite ledger path")
 
+    p_reconcile = subparsers.add_parser(
+        "reconcile", help="Recompute a committed batch and reconcile against the ledger"
+    )
+    p_reconcile.add_argument("--db", required=True, help="SQLite ledger path")
+    p_reconcile.add_argument("--batch-key", required=True, help="Committed batch to recompute")
+
+    p_gate = subparsers.add_parser(
+        "release-gate",
+        help="Run a deterministic end-to-end ramp/rollback adjudication demo",
+    )
+    p_gate.add_argument("--db", default=":memory:", help="SQLite ledger path")
+    p_gate.add_argument(
+        "--scenario",
+        choices=("clean", "ultrafine_drift", "version_mix", "slow_path"),
+        default="clean",
+        help="Trial scenario injected into the adjudication",
+    )
+
     p_serve = subparsers.add_parser("serve", help="Start pure-stdlib HTTP API server")
     p_serve.add_argument("--host", default="0.0.0.0", help="Bind host")
     p_serve.add_argument("--port", type=int, default=8000, help="Bind port")
@@ -114,6 +132,26 @@ def run_cli(argv: Sequence[str], out: TextIO | None = None) -> int:
         stream.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
         return 0 if report.all_passed else 1
 
+    if args.command == "reconcile":
+        cfg = _load_config(db_path=args.db)
+        pipeline = CalciteMillPipeline(config=cfg)
+        try:
+            result = pipeline.reconcile_batch(batch_key=args.batch_key)
+            stream.write(json.dumps(result, indent=2, sort_keys=True) + "\n")
+            return 0 if result["reconciled"] else 1
+        finally:
+            pipeline.close()
+
+    if args.command == "release-gate":
+        cfg = _load_config(db_path=args.db)
+        pipeline = CalciteMillPipeline(config=cfg)
+        try:
+            result = _run_release_gate_scenario(pipeline, args.scenario)
+            stream.write(json.dumps(result, indent=2, sort_keys=True) + "\n")
+            return 0 if result["decision"] == "RAMP" else 1
+        finally:
+            pipeline.close()
+
     if args.command == "serve":
         cfg = _load_config(db_path=args.db, config_path=args.config)
         pipeline = CalciteMillPipeline(config=cfg)
@@ -128,6 +166,60 @@ def run_cli(argv: Sequence[str], out: TextIO | None = None) -> int:
         return 0
 
     return 2
+
+
+def _run_release_gate_scenario(pipeline: CalciteMillPipeline, scenario: str) -> dict[str, object]:
+    """Build deterministic per-line trials, adjudicate, and persist the decision basis."""
+    from dataclasses import replace
+    from decimal import Decimal
+
+    from calcite_mill_shard.classifier_intake import MillTelemetryFrame
+
+    bench = PowderParityBenchService(shard_count=4)
+    lines = ("VRM-A", "VRM-B")
+    trials = []
+    for idx, line in enumerate(lines):
+        frames = bench.generate_mill_frames(96, seed=2000 + idx)
+        reference = [
+            MillTelemetryFrame(
+                mill_line=f.mill_line, wheel_ch=f.wheel_ch, laser_seq=f.laser_seq,
+                event_ts_ms=f.event_ts_ms, rotor_rpm=f.rotor_rpm,
+                grinding_pressure_mpa=f.grinding_pressure_mpa, air_sweep_m3h=f.air_sweep_m3h,
+                feed_moisture_pct=f.feed_moisture_pct, d50_um=f.d50_um, d97_um=f.d97_um,
+                calibration_version="legacy-v1",
+            )
+            for f in frames
+        ]
+        candidate = [
+            MillTelemetryFrame(
+                mill_line=f.mill_line, wheel_ch=f.wheel_ch, laser_seq=f.laser_seq,
+                event_ts_ms=f.event_ts_ms, rotor_rpm=f.rotor_rpm,
+                grinding_pressure_mpa=f.grinding_pressure_mpa, air_sweep_m3h=f.air_sweep_m3h,
+                feed_moisture_pct=f.feed_moisture_pct, d50_um=f.d50_um, d97_um=f.d97_um,
+                calibration_version="calib-v2",
+            )
+            for f in frames
+        ]
+        cutoff = frames[-1].event_ts_ms + 10_000
+        trials.append(
+            pipeline.run_line_trial(
+                mill_line=line,
+                candidate_frames=candidate,
+                reference_frames=reference,
+                calibration_version="calib-v2",
+                cutoff_ts_ms=cutoff,
+                ultrafine_wheel_ch="W1",
+            )
+        )
+
+    if scenario == "ultrafine_drift":
+        trials[0] = replace(trials[0], ultrafine_d97_drift_ratio=Decimal("0.18"))
+    elif scenario == "version_mix":
+        trials[1] = replace(trials[1], version_pin_held=False)
+    elif scenario == "slow_path":
+        trials[0] = replace(trials[0], p95_batch_latency_ms=42.0, elapsed_ms_1000=1800.0)
+
+    return pipeline.adjudicate_release(trials, scope="all_lines", persist=True)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

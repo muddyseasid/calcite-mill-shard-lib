@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -164,6 +165,48 @@ class TestMillStateLedger(unittest.TestCase):
 
         with self.assertRaises(VersionNotFoundError):
             self.ledger.rollback_to_version(target_version=2)
+
+    def test_commit_retains_canonical_payload_for_recompute(self) -> None:
+        self.ledger.commit_batch(
+            batch_key="payload-1",
+            payload_hash="h-payload",
+            expected_epoch=0,
+            record_count=4,
+            weights_json="{}",
+            step_count=1,
+            norm_anchors_json="{}",
+            summary_json='{"fold_digest":"d1"}',
+            calibration_version="calib-v2",
+            canonical_payload_json='{"frames":[]}',
+            cutoff_ts_ms=12345,
+            retracted_channels_json='["W3"]',
+        )
+        rec = self.ledger.get_batch_payload("payload-1")
+        self.assertIsNotNone(rec)
+        assert rec is not None
+        self.assertEqual(rec.calibration_version, "calib-v2")
+        self.assertEqual(rec.cutoff_ts_ms, 12345)
+        self.assertEqual(json.loads(rec.retracted_channels_json), ["W3"])
+        snap = self.ledger.snapshot()
+        run = next(r for r in snap.runs if r.batch_key == "payload-1")
+        self.assertEqual(run.calibration_version, "calib-v2")
+        self.assertEqual([p.batch_key for p in snap.payloads], ["payload-1"])
+
+    def test_release_decision_is_persisted_with_evidence(self) -> None:
+        record = self.ledger.record_release_decision(
+            decision="ROLLBACK",
+            scope="all_lines",
+            trial_count=2,
+            lines_json='["VRM-A", "VRM-B"]',
+            guardrails_json='{"max_reject_ratio": "0.02"}',
+            evidence_json='{"trials": []}',
+            rationale="version_pin failed on VRM-A",
+        )
+        self.assertEqual(record.decision, "ROLLBACK")
+        snap = self.ledger.snapshot()
+        self.assertEqual(len(snap.release_decisions), 1)
+        self.assertEqual(snap.release_decisions[0].decision_id, record.decision_id)
+        self.assertIn("version_pin", snap.release_decisions[0].rationale)
 
 
 if __name__ == "__main__":

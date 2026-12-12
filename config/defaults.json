@@ -12,7 +12,17 @@
     "softmax_temperature": "1.0",
     "agglom_quarantine_z": "3.2",
     "drift_alert_threshold": "0.45",
-    "default_target_d97_um": "10.0"
+    "default_target_d97_um": "10.0",
+    "default_calibration_version": "legacy-v1"
+  },
+  "release_gate": {
+    "max_p95_batch_latency_ms": 25.0,
+    "max_peak_memory_kib": 32768.0,
+    "max_1000_sample_elapsed_ms": 1500.0,
+    "max_reject_ratio": "0.02",
+    "max_ultrafine_d97_drift_ratio": "0.05",
+    "min_lines_evaluated": 1,
+    "require_version_pin_held": true
   },
   "server": {
     "host": "0.0.0.0",

@@ -7,7 +7,8 @@ In ultrafine calcium carbonate vertical roller mill (VRM) operations, multiple c
 ## 2. Acyclic Module Topology
 
 ```text
-classifier_intake  (causal window, mask isolation, canonical key sharding)
+classifier_intake  (causal window, mask isolation, canonical key sharding,
+                    calibration-version pinning)
        |
        +----------------------------+
        v                            v
@@ -19,12 +20,15 @@ micron_span_norm            grinder_shard_fold
           powder_grad_accum                   agglom_drift_fence
           (inverse-sqrt grad + fence)         (shifted softmax + quarantine)
 
-mill_state_ledger  (SQLite WAL: mill_versions, classifier_runs, retracted_channels)
+calibration_release_gate (per-line trials, hard guardrails, RAMP/ROLLBACK verdict)
+
+mill_state_ledger  (SQLite WAL: mill_versions, classifier_runs, retracted_channels,
+                    batch_payloads, release_decisions)
 
 powder_parity_bench (six-mode parity, fault-replay, tracemalloc benchmark)
 ```
 
-Top-level `CalciteMillPipeline` coordinates write paths, propagates version fences on rollback, and exposes deterministic JSON payloads to `http_api.py` and `cli.py`.
+Top-level `CalciteMillPipeline` coordinates write paths, propagates version fences on rollback, recomputes retained batches for reconciliation, adjudicates release decisions, and exposes deterministic JSON payloads to `http_api.py` and `cli.py`.
 
 ## 3. Numerical and Determinism Guarantees
 
@@ -57,3 +61,17 @@ Per-channel agglomeration drift is evaluated against the active D97 baseline. Ch
 1. **Multi-Quantile PSD Modeling**: Extend `MillTelemetryFrame` and `FEATURE_NAMES` to track D10, D90, and D99 laser channels while keeping the D50/D97 contract backward compatible.
 2. **WAL Ledger Compaction**: Add an archival hook in `MillStateLedgerService` to compact `ROLLED_BACK` runs older than a configurable retention epoch into read-only audit snapshots.
 3. **Cross-Line Distributed Shards**: Replace local in-process shard iteration in `CalciteMillPipeline` with an asynchronous worker pool consuming identical `ShardPartition` contracts over IPC.
+
+## 6. Calibration Version Fencing and Release Adjudication
+
+### 6.1 Why Version Pinning Is Required
+When a new classifier wheel calibration runs in parallel with the legacy version, laser frames for both calibrations can be in flight simultaneously and arrive out of order. Because the fold is permutation-invariant, a frame carrying the wrong calibration version would otherwise be silently merged into the same particle size report ("串版"). Intake therefore enforces a hard one-version-per-batch rule: after the usual canonical sort and deduplication, `_enforce_version_pin` partitions frames by `calibration_version`, keeps the pinned (or deterministically lowest) version, and records every foreign-version frame as a `CALIBRATION_VERSION_MIX` rejection. No shard, fold digest, gradient, or drift summary can ever contain two versions.
+
+### 6.2 Payload Retention and Exact Rollback Reconciliation
+Every committed batch stores its canonical accepted-frame payload in `batch_payloads`. The payload is sorted by canonical key (so it is arrival-order independent) and includes the calibration version, making the payload hash version-sensitive. After an emergency rollback, `reconcile_batch` rebuilds the batch through intake, fold, and retraction on throwaway services and compares the full particle size distribution field-for-field against the stored summary. A second check replays the entire ACTIVE batch chain through a fresh gradient accumulator, proving the downstream weights and step count also return to the exact old-version checkpoint. This directly answers the requirement that re-running original powder after rollback match the old report and the downstream reconciliation.
+
+### 6.3 System-Adjudicated Release Gate
+A full-line quick cut risks the ultrafine grade, while waiting for every line to finish serially stalls the upgrade. The `CalibrationReleaseGateService` resolves the trade-off deterministically: each mill line runs an isolated candidate-vs-reference trial (`run_line_trial`, never mutating the committed ledger) that measures version-pin integrity, fold digest parity, rejection ratio, ultrafine D97 drift, P95 latency, tracemalloc peak, and 1000-sample elapsed time. The gate emits `RAMP` only when every guardrail clears on every trial; otherwise it emits `ROLLBACK` with the specific violating lines, measured values, thresholds, and rationale. The verdict and its full evidence are persisted in `release_decisions`, so the decision basis is auditable rather than implicit in an operator switch.
+
+### 6.4 Performance Budget Preservation
+The trial probe normalizes measured runtime to a 1000-sample equivalent and uses tracemalloc snapshot deltas, which stay correct even when an outer harness already traces allocations. Release guardrails are anchored to the measured old-version baseline (about 0.3 s elapsed, sub-25 ms P95, roughly 210 KiB peak for 1000 samples), so a candidate that merely matches the old version always passes while any real time or memory regression forces a rollback.

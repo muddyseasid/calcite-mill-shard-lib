@@ -45,6 +45,34 @@ class ClassifierRunRecord:
     summary_json: str
     status: str
     created_at_ms: int
+    calibration_version: str = "legacy-v1"
+
+
+@dataclass(frozen=True)
+class BatchPayloadRecord:
+    """Canonical accepted-frame snapshot retained for rollback recompute and reconciliation."""
+
+    batch_key: str
+    calibration_version: str
+    cutoff_ts_ms: int
+    retracted_channels_json: str
+    canonical_payload_json: str
+    created_at_ms: int
+
+
+@dataclass(frozen=True)
+class ReleaseDecisionRecord:
+    """System-adjudicated ramp/rollback decision with the evidence that justified it."""
+
+    decision_id: int
+    decided_at_ms: int
+    decision: str
+    scope: str
+    trial_count: int
+    lines_json: str
+    guardrails_json: str
+    evidence_json: str
+    rationale: str
 
 
 @dataclass(frozen=True)
@@ -93,3 +121,5 @@ class LedgerSnapshot:
     versions: tuple[MillVersionRecord, ...]
     runs: tuple[ClassifierRunRecord, ...]
     retractions: tuple[RetractedChannelRecord, ...]
+    payloads: tuple[BatchPayloadRecord, ...] = ()
+    release_decisions: tuple[ReleaseDecisionRecord, ...] = ()

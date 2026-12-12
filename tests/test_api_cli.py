@@ -151,6 +151,88 @@ class TestApiAndCli(unittest.TestCase):
         self.assertTrue(data["all_passed"])
         self.assertEqual(len(data["checks"]), 6)
 
+    def test_batch_version_pin_and_reconcile_endpoints(self) -> None:
+        frames = _api_frames(1, 6)
+        for frame in frames:
+            frame["calibration_version"] = "calib-v2"
+        req = json.dumps(
+            {
+                "batch_key": "pin-b1",
+                "frames": frames,
+                "cutoff_ts_ms": 50_000,
+                "calibration_version": "calib-v2",
+            }
+        ).encode("utf-8")
+        st, body = self.router.dispatch("POST", "/api/v1/mill/batches", req)
+        self.assertEqual(st, 200)
+        self.assertEqual(body["calibration_version"], "calib-v2")
+        self.assertTrue(body["version_pin_held"])
+
+        st_rec, rec = self.router.dispatch(
+            "POST",
+            "/api/v1/mill/reconcile",
+            json.dumps({"batch_key": "pin-b1"}).encode("utf-8"),
+        )
+        self.assertEqual(st_rec, 200)
+        self.assertTrue(rec["reconciled"])
+        self.assertTrue(rec["distribution_match"])
+        self.assertTrue(rec["downstream_chain_match"])
+
+    def test_reconcile_unknown_batch_returns_404(self) -> None:
+        st, body = self.router.dispatch(
+            "POST",
+            "/api/v1/mill/reconcile",
+            json.dumps({"batch_key": "missing"}).encode("utf-8"),
+        )
+        self.assertEqual(st, 404)
+        self.assertIn("error", body)
+
+    def test_release_gate_endpoint_rolls_back_on_violation(self) -> None:
+        trial = {
+            "mill_line": "VRM-A",
+            "calibration_version": "calib-v2",
+            "sample_count": 100,
+            "accepted_count": 99,
+            "rejected_count": 1,
+            "version_pin_held": False,
+            "fold_digest": "d1",
+            "reference_fold_digest": "d0",
+            "digest_matches": False,
+            "ultrafine_d97_um": "12.0",
+            "reference_ultrafine_d97_um": "10.0",
+            "ultrafine_d97_drift_ratio": "0.20",
+            "p95_batch_latency_ms": 12.0,
+            "peak_memory_kib": 200.0,
+            "elapsed_ms_1000": 400.0,
+        }
+        st, body = self.router.dispatch(
+            "POST",
+            "/api/v1/mill/release-gate",
+            json.dumps({"trials": [trial], "scope": "VRM-A"}).encode("utf-8"),
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(body["decision"], "ROLLBACK")
+        self.assertFalse(body["allowed_to_ramp"])
+        guardrails = {v["guardrail"] for v in body["violations"]}
+        self.assertIn("version_pin", guardrails)
+        self.assertIn("fold_digest_parity", guardrails)
+        self.assertIn("ultrafine_d97_drift", guardrails)
+
+    def test_release_gate_endpoint_rejects_malformed_trial(self) -> None:
+        st, body = self.router.dispatch(
+            "POST",
+            "/api/v1/mill/release-gate",
+            json.dumps({"trials": [{"mill_line": "VRM-A"}]}).encode("utf-8"),
+        )
+        self.assertEqual(st, 400)
+
+    def test_new_routes_are_registered(self) -> None:
+        st, body = self.router.dispatch("GET", "/routes")
+        self.assertEqual(st, 200)
+        paths = {r["path"] for r in body["routes"]}
+        self.assertIn("/api/v1/mill/reconcile", paths)
+        self.assertIn("/api/v1/mill/release-gate", paths)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -18,6 +18,8 @@ class FrameRejectionReason(str, Enum):
     PADDED_SENTINEL = "padded_sentinel"
     MALFORMED_KEY = "malformed_key"
     DUPLICATE_KEY = "duplicate_key"
+    CALIBRATION_VERSION_MIX = "calibration_version_mix"
+    MALFORMED_CALIBRATION_VERSION = "malformed_calibration_version"
 
 
 @dataclass(frozen=True)
@@ -36,6 +38,7 @@ class MillTelemetryFrame:
     d97_um: Decimal
     is_bypass: bool = False
     is_padded: bool = False
+    calibration_version: str = "legacy-v1"
 
     @property
     def canonical_key(self) -> tuple[str, str, int]:
@@ -60,6 +63,8 @@ class IntakeWindowPolicy:
     max_air_sweep_m3h: Decimal = Decimal("95000")
     max_moisture_pct: Decimal = Decimal("25")
     enforce_upper_bounds: bool = True
+    expected_calibration_version: str | None = None
+    strict_version_pin: bool = False
 
 
 @dataclass(frozen=True)
@@ -90,3 +95,10 @@ class IntakeBatchResult:
     future_cutoff_count: int
     non_finite_count: int
     duplicate_key_count: int
+    calibration_version: str
+    version_mix_count: int = 0
+
+    @property
+    def version_pin_held(self) -> bool:
+        """True when every accepted frame belongs to a single calibration version."""
+        return self.version_mix_count == 0

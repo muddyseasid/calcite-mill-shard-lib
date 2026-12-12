@@ -7,12 +7,14 @@ import threading
 import time
 
 from calcite_mill_shard.mill_state_ledger.contracts import (
+    BatchPayloadRecord,
     ClassifierRunRecord,
     CommitBatchOutcome,
     IdempotencyConflictError,
     LedgerConcurrencyError,
     LedgerSnapshot,
     MillVersionRecord,
+    ReleaseDecisionRecord,
     RetractedChannelRecord,
     RollbackOutcome,
     VersionNotFoundError,
@@ -21,9 +23,15 @@ from calcite_mill_shard.mill_state_ledger.contracts import (
 DDL_STATEMENTS = (
     "CREATE TABLE IF NOT EXISTS ledger_meta (id INTEGER PRIMARY KEY CHECK (id = 1), active_version INTEGER NOT NULL, current_epoch INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS mill_versions (version_id INTEGER PRIMARY KEY, parent_version INTEGER NOT NULL, epoch INTEGER NOT NULL, batch_key TEXT NOT NULL, payload_hash TEXT NOT NULL, weights_json TEXT NOT NULL, step_count INTEGER NOT NULL, norm_anchors_json TEXT NOT NULL, status TEXT NOT NULL, created_at_ms INTEGER NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS classifier_runs (batch_key TEXT PRIMARY KEY, version_id INTEGER NOT NULL, epoch INTEGER NOT NULL, payload_hash TEXT NOT NULL, record_count INTEGER NOT NULL, summary_json TEXT NOT NULL, status TEXT NOT NULL, created_at_ms INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS classifier_runs (batch_key TEXT PRIMARY KEY, version_id INTEGER NOT NULL, epoch INTEGER NOT NULL, payload_hash TEXT NOT NULL, record_count INTEGER NOT NULL, summary_json TEXT NOT NULL, status TEXT NOT NULL, created_at_ms INTEGER NOT NULL, calibration_version TEXT NOT NULL DEFAULT 'legacy-v1')",
     "CREATE TABLE IF NOT EXISTS retracted_channels (retraction_id INTEGER PRIMARY KEY AUTOINCREMENT, wheel_ch TEXT NOT NULL, batch_key TEXT NOT NULL, reason TEXT NOT NULL, applied_version INTEGER NOT NULL, created_at_ms INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS batch_payloads (batch_key TEXT PRIMARY KEY, calibration_version TEXT NOT NULL, cutoff_ts_ms INTEGER NOT NULL, retracted_channels_json TEXT NOT NULL, canonical_payload_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS release_decisions (decision_id INTEGER PRIMARY KEY AUTOINCREMENT, decided_at_ms INTEGER NOT NULL, decision TEXT NOT NULL, scope TEXT NOT NULL, trial_count INTEGER NOT NULL, lines_json TEXT NOT NULL, guardrails_json TEXT NOT NULL, evidence_json TEXT NOT NULL, rationale TEXT NOT NULL)",
 )
+
+
+def _column_names(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {str(row["name"]) for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
 
 
 class MillStateLedgerService:
@@ -54,6 +62,11 @@ class MillStateLedgerService:
             try:
                 for stmt in DDL_STATEMENTS:
                     self._conn.execute(stmt)
+                # Migrate ledger files created before calibration-version fencing.
+                if "calibration_version" not in _column_names(self._conn, "classifier_runs"):
+                    self._conn.execute(
+                        "ALTER TABLE classifier_runs ADD COLUMN calibration_version TEXT NOT NULL DEFAULT 'legacy-v1'"
+                    )
                 self._conn.execute("COMMIT")
             except Exception:
                 self._conn.execute("ROLLBACK")
@@ -97,6 +110,10 @@ class MillStateLedgerService:
         step_count: int,
         norm_anchors_json: str,
         summary_json: str,
+        calibration_version: str = "legacy-v1",
+        canonical_payload_json: str | None = None,
+        cutoff_ts_ms: int = 0,
+        retracted_channels_json: str = "[]",
     ) -> CommitBatchOutcome:
         """Atomically commit a batch with idempotency and optimistic epoch fencing."""
         with self._lock:
@@ -131,9 +148,17 @@ class MillStateLedgerService:
                     (next_ver, active_ver, next_epoch, batch_key, payload_hash, weights_json, step_count, norm_anchors_json, now_ms),
                 )
                 self._conn.execute(
-                    "INSERT INTO classifier_runs VALUES (?, ?, ?, ?, ?, ?, 'ACTIVE', ?)",
-                    (batch_key, next_ver, next_epoch, payload_hash, record_count, summary_json, now_ms),
+                    "INSERT INTO classifier_runs VALUES (?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?)",
+                    (batch_key, next_ver, next_epoch, payload_hash, record_count, summary_json, now_ms, calibration_version),
                 )
+                if canonical_payload_json is not None:
+                    self._conn.execute(
+                        "INSERT INTO batch_payloads VALUES (?, ?, ?, ?, ?, ?)",
+                        (
+                            batch_key, calibration_version, cutoff_ts_ms,
+                            retracted_channels_json, canonical_payload_json, now_ms,
+                        ),
+                    )
                 self._conn.execute("UPDATE ledger_meta SET active_version = ?, current_epoch = ? WHERE id = 1", (next_ver, next_epoch))
                 self._conn.execute("COMMIT")
                 return CommitBatchOutcome(next_ver, next_epoch, batch_key, False, "COMMITTED")
@@ -142,6 +167,53 @@ class MillStateLedgerService:
             except Exception:
                 self._conn.execute("ROLLBACK")
                 raise
+
+    def get_batch_payload(self, batch_key: str) -> BatchPayloadRecord | None:
+        """Return the retained canonical payload snapshot for a batch key."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM batch_payloads WHERE batch_key = ?", (batch_key,)
+            ).fetchone()
+            return None if row is None else self._hydrate_payload(row)
+
+    def record_release_decision(
+        self,
+        decision: str,
+        scope: str,
+        trial_count: int,
+        lines_json: str,
+        guardrails_json: str,
+        evidence_json: str,
+        rationale: str,
+    ) -> ReleaseDecisionRecord:
+        """Persist the system-adjudicated ramp/rollback decision and its evidence."""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                now_ms = int(time.time() * 1000)
+                cur = self._conn.execute(
+                    "INSERT INTO release_decisions (decided_at_ms, decision, scope, trial_count, lines_json, guardrails_json, evidence_json, rationale) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (now_ms, decision, scope, trial_count, lines_json, guardrails_json, evidence_json, rationale),
+                )
+                self._conn.execute("COMMIT")
+                return ReleaseDecisionRecord(
+                    int(cur.lastrowid or 0), now_ms, decision, scope, trial_count,
+                    lines_json, guardrails_json, evidence_json, rationale,
+                )
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    @staticmethod
+    def _hydrate_payload(row: sqlite3.Row) -> BatchPayloadRecord:
+        return BatchPayloadRecord(
+            batch_key=str(row["batch_key"]),
+            calibration_version=str(row["calibration_version"]),
+            cutoff_ts_ms=int(row["cutoff_ts_ms"]),
+            retracted_channels_json=str(row["retracted_channels_json"]),
+            canonical_payload_json=str(row["canonical_payload_json"]),
+            created_at_ms=int(row["created_at_ms"]),
+        )
 
     def record_retraction(
         self, wheel_ch: str, batch_key: str, reason: str, expected_epoch: int
@@ -221,6 +293,8 @@ class MillStateLedgerService:
             ver_rows = self._conn.execute("SELECT * FROM mill_versions ORDER BY version_id ASC").fetchall()
             run_rows = self._conn.execute("SELECT * FROM classifier_runs ORDER BY version_id ASC, batch_key ASC").fetchall()
             ret_rows = self._conn.execute("SELECT * FROM retracted_channels ORDER BY retraction_id ASC").fetchall()
+            payload_rows = self._conn.execute("SELECT * FROM batch_payloads ORDER BY batch_key ASC").fetchall()
+            decision_rows = self._conn.execute("SELECT * FROM release_decisions ORDER BY decision_id ASC").fetchall()
             return LedgerSnapshot(
                 active_version=active_ver,
                 current_epoch=current_epoch,
@@ -237,6 +311,7 @@ class MillStateLedgerService:
                     ClassifierRunRecord(
                         str(r["batch_key"]), int(r["version_id"]), int(r["epoch"]), str(r["payload_hash"]),
                         int(r["record_count"]), str(r["summary_json"]), str(r["status"]), int(r["created_at_ms"]),
+                        str(r["calibration_version"]),
                     )
                     for r in run_rows
                 ),
@@ -246,5 +321,14 @@ class MillStateLedgerService:
                         str(r["reason"]), int(r["applied_version"]), int(r["created_at_ms"]),
                     )
                     for r in ret_rows
+                ),
+                payloads=tuple(self._hydrate_payload(r) for r in payload_rows),
+                release_decisions=tuple(
+                    ReleaseDecisionRecord(
+                        int(r["decision_id"]), int(r["decided_at_ms"]), str(r["decision"]), str(r["scope"]),
+                        int(r["trial_count"]), str(r["lines_json"]), str(r["guardrails_json"]),
+                        str(r["evidence_json"]), str(r["rationale"]),
+                    )
+                    for r in decision_rows
                 ),
             )

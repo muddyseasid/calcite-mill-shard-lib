@@ -23,6 +23,8 @@ API_ROUTES: tuple[dict[str, str], ...] = (
     {"method": "POST", "path": "/api/v1/mill/rollback", "description": "Roll back version and fence modules"},
     {"method": "POST", "path": "/api/v1/mill/retractions", "description": "Record late wheel channel retraction"},
     {"method": "POST", "path": "/api/v1/mill/parity", "description": "Run six-mode equivalence audit"},
+    {"method": "POST", "path": "/api/v1/mill/reconcile", "description": "Recompute a batch post-rollback and reconcile against old-version ledger"},
+    {"method": "POST", "path": "/api/v1/mill/release-gate", "description": "Adjudicate ramp versus rollback from per-line trial evidence"},
 )
 
 
@@ -82,12 +84,16 @@ class MillApiRouter:
                 if expected_epoch is not None:
                     expected_epoch = int(expected_epoch)
                 retracted = payload.get("retracted_channels", [])
+                calibration_version = payload.get("calibration_version")
+                if calibration_version is not None:
+                    calibration_version = str(calibration_version).strip()
                 res = self._pipeline.submit_batch(
                     batch_key=batch_key,
                     raw_frames=frames,
                     cutoff_ts_ms=cutoff_ts_ms,
                     expected_epoch=expected_epoch,
                     retracted_channels=list(retracted) if isinstance(retracted, list) else [],
+                    calibration_version=calibration_version,
                 )
                 return int(HTTPStatus.OK), res
 
@@ -129,13 +135,62 @@ class MillApiRouter:
                 res = self._pipeline.run_parity_audit(sample_count=sample_count, seed=seed)
                 return int(HTTPStatus.OK), res
 
+            if path == "/api/v1/mill/reconcile":
+                batch_key = str(payload.get("batch_key", "")).strip()
+                if not batch_key:
+                    return int(HTTPStatus.BAD_REQUEST), {"error": "batch_key is required"}
+                res = self._pipeline.reconcile_batch(batch_key=batch_key)
+                return int(HTTPStatus.OK), res
+
+            if path == "/api/v1/mill/release-gate":
+                res = self._dispatch_release_gate(payload)
+                if isinstance(res, tuple):
+                    return res
+                return int(HTTPStatus.OK), res
+
             return int(HTTPStatus.NOT_FOUND), {"error": f"route not found: POST {path}"}
         except (IdempotencyConflictError, LedgerConcurrencyError) as exc:
             return int(HTTPStatus.CONFLICT), {"error": str(exc)}
         except VersionNotFoundError as exc:
             return int(HTTPStatus.NOT_FOUND), {"error": str(exc)}
+        except KeyError as exc:
+            return int(HTTPStatus.NOT_FOUND), {"error": str(exc)}
         except (ValueError, TypeError) as exc:
             return int(HTTPStatus.BAD_REQUEST), {"error": str(exc)}
+
+    def _dispatch_release_gate(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]] | dict[str, Any]:
+        from calcite_mill_shard.calibration_release_gate import LineTrialReport
+        from decimal import Decimal
+
+        raw_trials = payload.get("trials")
+        if not isinstance(raw_trials, list) or not raw_trials:
+            return int(HTTPStatus.BAD_REQUEST), {"error": "trials (non-empty list) is required"}
+        try:
+            trials = [
+                LineTrialReport(
+                    mill_line=str(item["mill_line"]),
+                    calibration_version=str(item["calibration_version"]),
+                    sample_count=int(item["sample_count"]),
+                    accepted_count=int(item["accepted_count"]),
+                    rejected_count=int(item["rejected_count"]),
+                    version_pin_held=bool(item["version_pin_held"]),
+                    fold_digest=str(item["fold_digest"]),
+                    reference_fold_digest=str(item["reference_fold_digest"]),
+                    digest_matches=bool(item["digest_matches"]),
+                    ultrafine_d97_um=Decimal(str(item["ultrafine_d97_um"])),
+                    reference_ultrafine_d97_um=Decimal(str(item["reference_ultrafine_d97_um"])),
+                    ultrafine_d97_drift_ratio=Decimal(str(item["ultrafine_d97_drift_ratio"])),
+                    p95_batch_latency_ms=float(item["p95_batch_latency_ms"]),
+                    peak_memory_kib=float(item["peak_memory_kib"]),
+                    elapsed_ms_1000=float(item["elapsed_ms_1000"]),
+                )
+                for item in raw_trials
+            ]
+        except (KeyError, TypeError, ValueError) as exc:
+            return int(HTTPStatus.BAD_REQUEST), {"error": f"invalid trial entry: {exc}"}
+        scope = str(payload.get("scope", "all_lines"))
+        persist = bool(payload.get("persist", True))
+        return self._pipeline.adjudicate_release(trials, scope=scope, persist=persist)
 
     @staticmethod
     def _parse_json_body(body_bytes: bytes) -> tuple[dict[str, Any], str | None]:
