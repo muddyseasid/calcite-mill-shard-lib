@@ -1,0 +1,22 @@
+{
+  "mill_defaults": {
+    "decimal_precision": 34,
+    "quantize_scale": "0.000000000001",
+    "shard_count": 4,
+    "max_rotor_rpm": 1200.0,
+    "max_grinding_pressure_mpa": 12.0,
+    "max_air_sweep_m3h": 95000.0,
+    "max_feed_moisture_pct": 25.0,
+    "base_learning_rate": "0.05",
+    "gradient_clip_norm": "1.50",
+    "softmax_temperature": "1.0",
+    "agglom_quarantine_z": "3.2",
+    "drift_alert_threshold": "0.45",
+    "default_target_d97_um": "10.0"
+  },
+  "server": {
+    "host": "0.0.0.0",
+    "port": 8000,
+    "db_path": ":memory:"
+  }
+}
